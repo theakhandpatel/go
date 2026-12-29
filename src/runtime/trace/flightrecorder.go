@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 	_ "unsafe" // added for go linkname usage
 )
@@ -36,8 +37,9 @@ type FlightRecorder struct {
 	targetSize   uint64
 	targetPeriod time.Duration
 
-	enabled bool       // whether the flight recorder is enabled.
-	writing sync.Mutex // protects concurrent calls to WriteTo
+	mu      sync.RWMutex // protects lifecycle state: Start, Stop, and WriteTo
+	enabled atomic.Bool  // whether the flight recorder is enabled.
+	writing atomic.Bool  // whether a WriteTo call is in progress
 
 	// The values of targetSize and targetPeriod we've committed to since the last Start.
 	wantSize uint64
@@ -66,7 +68,10 @@ func NewFlightRecorder(cfg FlightRecorderConfig) *FlightRecorder {
 // In addition, currently only one flight recorder may be active in the program.
 // Returns an error if the flight recorder cannot be started or is already started.
 func (fr *FlightRecorder) Start() error {
-	if fr.enabled {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+
+	if fr.enabled.Load() {
 		return fmt.Errorf("cannot enable a enabled flight recorder")
 	}
 	fr.wantSize = fr.targetSize
@@ -80,19 +85,23 @@ func (fr *FlightRecorder) Start() error {
 		return err
 	}
 
-	fr.enabled = true
+	fr.enabled.Store(true)
 	return nil
 }
 
 // Stop ends recording of trace data. It blocks until any concurrent WriteTo calls complete.
 func (fr *FlightRecorder) Stop() {
-	if !fr.enabled {
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+
+	if !fr.enabled.Load() {
 		return
 	}
-	fr.enabled = false
+	fr.enabled.Store(false)
 	tracing.unsubscribeFlightRecorder()
 
-	// Reset all state. No need to lock because the reader has already exited.
+	// Reset all state. No need to lock because the reader has already exited
+	// and we hold fr.mu.
 	fr.active = rawGeneration{}
 	fr.ring = nil
 }
@@ -100,7 +109,7 @@ func (fr *FlightRecorder) Stop() {
 // Enabled returns true if the flight recorder is active.
 // Specifically, it will return true if Start did not return an error, and Stop has not yet been called.
 // It is safe to call from multiple goroutines simultaneously.
-func (fr *FlightRecorder) Enabled() bool { return fr.enabled }
+func (fr *FlightRecorder) Enabled() bool { return fr.enabled.Load() }
 
 // WriteTo snapshots the moving window tracked by the flight recorder.
 // The snapshot is expected to contain data that is up-to-date as of when WriteTo is called,
@@ -109,15 +118,17 @@ func (fr *FlightRecorder) Enabled() bool { return fr.enabled }
 // An error is returned upon failure to write to w, if another WriteTo call is already in-progress,
 // or if the flight recorder is inactive.
 func (fr *FlightRecorder) WriteTo(w io.Writer) (n int64, err error) {
-	if !fr.enabled {
+	fr.mu.RLock()
+	defer fr.mu.RUnlock()
+	if !fr.enabled.Load() {
 		return 0, fmt.Errorf("cannot snapshot a disabled flight recorder")
 	}
-	if !fr.writing.TryLock() {
+	if !fr.writing.CompareAndSwap(false, true) {
 		// Indicates that a call to WriteTo was made while one was already in progress.
 		// If the caller of WriteTo sees this error, they should use the result from the other call to WriteTo.
 		return 0, fmt.Errorf("call to WriteTo for trace.FlightRecorder already in progress")
 	}
-	defer fr.writing.Unlock()
+	defer fr.writing.Store(false)
 
 	// Force a global buffer flush.
 	runtime_traceAdvance(false)

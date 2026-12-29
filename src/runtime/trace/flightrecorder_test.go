@@ -314,3 +314,85 @@ func TestTraceAndFlightRecorder(t *testing.T) {
 		t.Errorf("trace should be longer than the flight recorder: trace=%d flight record=%d", tBuf.Len(), frBuf.Len())
 	}
 }
+
+func TestFlightRecorderConcurrentEnabled(t *testing.T) {
+	if trace.IsEnabled() {
+		t.Skip("cannot run flight recorder tests when tracing is enabled")
+	}
+	fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{})
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				fr.Enabled()
+			}
+		}
+	}()
+	for range 20 {
+		if err := fr.Start(); err != nil {
+			t.Fatalf("unexpected error on Start: %v", err)
+		}
+		fr.Stop()
+	}
+	close(done)
+	wg.Wait()
+}
+
+type blockingWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		close(w.entered)
+		<-w.release
+	})
+	return len(p), nil
+}
+
+func TestFlightRecorderStopWaitsForWriteTo(t *testing.T) {
+	if trace.IsEnabled() {
+		t.Skip("cannot run flight recorder tests when tracing is enabled")
+	}
+	fr := trace.NewFlightRecorder(trace.FlightRecorderConfig{})
+	if err := fr.Start(); err != nil {
+		t.Fatalf("unexpected error on Start: %v", err)
+	}
+	bw := &blockingWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := fr.WriteTo(bw)
+		writeDone <- err
+	}()
+	<-bw.entered
+
+	stopDone := make(chan struct{})
+	go func() {
+		fr.Stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+		close(bw.release)
+		<-writeDone
+		t.Fatal("Stop returned before concurrent WriteTo completed")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(bw.release)
+	if err := <-writeDone; err != nil {
+		t.Fatalf("unexpected error from WriteTo: %v", err)
+	}
+	<-stopDone
+	if fr.Enabled() {
+		t.Fatal("flight recorder still enabled after Stop")
+	}
+}
