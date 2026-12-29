@@ -2971,3 +2971,69 @@ func TestECHTLS12Server(t *testing.T) {
 		t.Fatalf("unexpected handshake error: got %q, want %q", err, expectedErr)
 	}
 }
+
+func TestTLS13EarlyDataRequiresFirstPSK(t *testing.T) {
+	// RFC 8446, Section 4.2.11: If the server supplies an "early_data"
+	// extension, the client MUST verify that the server's selected_identity
+	// is 0, and abort with illegal_parameter otherwise.
+	ee := &encryptedExtensionsMsg{
+		earlyData:    true,
+		alpnProtocol: "h2",
+	}
+	eeBytes := mustMarshal(t, ee)
+
+	tests := []struct {
+		name             string
+		selectedIdentity uint16
+		usingPSK         bool
+		wantErr          bool
+	}{
+		{name: "first PSK", usingPSK: true, selectedIdentity: 0},
+		{name: "without PSK", usingPSK: false, selectedIdentity: 0, wantErr: true},
+		// Go offers only one PSK identity, so a non-zero identity is rejected
+		// earlier in processServerHello. This case guards the RFC invariant
+		// for future multi-PSK support.
+		{name: "non-zero PSK identity", usingPSK: true, selectedIdentity: 1, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Client(&discardConn{}, testConfigClient())
+			c.vers = VersionTLS13
+			c.haveVers = true
+			c.cipherSuite = TLS_AES_128_GCM_SHA256
+			c.handBuf().Write(eeBytes)
+			hs := &clientHandshakeStateTLS13{
+				c: c,
+				hello: &clientHelloMsg{
+					earlyData:     true,
+					alpnProtocols: []string{"h2"},
+				},
+				serverHello: &serverHelloMsg{
+					selectedIdentityPresent: tc.usingPSK,
+					selectedIdentity:        tc.selectedIdentity,
+				},
+				session: &SessionState{
+					cipherSuite:  TLS_AES_128_GCM_SHA256,
+					alpnProtocol: "h2",
+				},
+				usingPSK:   tc.usingPSK,
+				transcript: cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256).hash.New(),
+			}
+
+			err := hs.readServerParameters()
+			if !tc.wantErr {
+				if err != nil {
+					t.Fatalf("readServerParameters rejected early_data %s: %v", tc.name, err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("readServerParameters accepted early_data %s; want illegal_parameter error", tc.name)
+			}
+			if !errors.Is(c.out.err, alertIllegalParameter) {
+				t.Fatalf("sent alert %v; want %v", c.out.err, alertIllegalParameter)
+			}
+		})
+	}
+}

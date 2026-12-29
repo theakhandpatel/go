@@ -582,6 +582,10 @@ func (hs *clientHandshakeStateTLS13) readServerParameters() error {
 		c.quicRejectedEarlyData()
 	}
 	if encryptedExtensions.earlyData {
+		if !hs.usingPSK || hs.serverHello.selectedIdentity != 0 {
+			c.sendAlert(alertIllegalParameter)
+			return errors.New("tls: server accepted 0-RTT without selecting the first PSK")
+		}
 		if hs.session.cipherSuite != c.cipherSuite {
 			c.sendAlert(alertHandshakeFailure)
 			return errors.New("tls: server accepted 0-RTT with the wrong cipher suite")

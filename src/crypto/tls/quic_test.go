@@ -7,6 +7,8 @@ package tls
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"crypto/tls/internal/fips140tls"
 	"errors"
 	"fmt"
@@ -857,5 +859,102 @@ func TestQUICEarlyDataVerifyConnectionFailed(t *testing.T) {
 	}
 	if _, srvEarlyData := srv2.readSecret[QUICEncryptionLevelEarly]; srvEarlyData {
 		t.Errorf("server received early data read secret despite VerifyConnection failure")
+	}
+}
+
+// TestQUICEarlyDataWithoutPSK checks that a client which offered 0-RTT
+// rejects a server that sends early_data without selecting the first PSK.
+// See RFC 8446, Section 4.2.11.
+func TestQUICEarlyDataWithoutPSK(t *testing.T) {
+	clientConfig := &QUICConfig{TLSConfig: testConfigClient()}
+	clientConfig.TLSConfig.MinVersion = VersionTLS13
+	clientConfig.TLSConfig.ClientSessionCache = NewLRUClientSessionCache(1)
+	clientConfig.TLSConfig.NextProtos = []string{"h3"}
+	clientConfig.TLSConfig.CurvePreferences = []CurveID{CurveP256}
+
+	serverConfig := &QUICConfig{TLSConfig: testConfigServer()}
+	serverConfig.TLSConfig.MinVersion = VersionTLS13
+	serverConfig.TLSConfig.NextProtos = []string{"h3"}
+
+	// First connection: obtain a session ticket that allows early data.
+	cli := newTestQUICClient(t, clientConfig)
+	cli.conn.SetTransportParameters(nil)
+	srv := newTestQUICServer(t, serverConfig)
+	srv.conn.SetTransportParameters(nil)
+	srv.ticketOpts.EarlyData = true
+	if err := runTestQUICConnection(context.Background(), cli, srv, nil); err != nil {
+		t.Fatalf("error during first connection handshake: %v", err)
+	}
+	firstSuite := cli.conn.ConnectionState().CipherSuite
+
+	// Second connection: start the client and capture its ClientHello.
+	cli2 := newTestQUICClient(t, clientConfig)
+	cli2.conn.SetTransportParameters(nil)
+	if err := cli2.conn.Start(context.Background()); err != nil {
+		t.Fatalf("cli2.Start: %v", err)
+	}
+	var clientHelloBytes []byte
+	offeredEarlyData := false
+	for {
+		ev := cli2.conn.NextEvent()
+		if ev.Kind == QUICNoEvent {
+			break
+		}
+		if ev.Kind == QUICWriteData && ev.Level == QUICEncryptionLevelInitial {
+			clientHelloBytes = append(clientHelloBytes, ev.Data...)
+		}
+		if ev.Kind == QUICSetWriteSecret && ev.Level == QUICEncryptionLevelEarly {
+			offeredEarlyData = true
+		}
+	}
+	if !offeredEarlyData {
+		t.Fatal("client did not offer 0-RTT early data on the second connection")
+	}
+	var hello clientHelloMsg
+	if !hello.unmarshal(clientHelloBytes) {
+		t.Fatal("failed to unmarshal ClientHello")
+	}
+	if len(hello.keyShares) == 0 || hello.keyShares[0].group != CurveP256 {
+		t.Fatal("ClientHello has no P-256 key share")
+	}
+
+	// Build a server flight that declines PSK resumption but still sends
+	// early_data in EncryptedExtensions.
+	curve := ecdh.P256()
+	serverKey, err := curve.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverHello := &serverHelloMsg{
+		vers:             VersionTLS12,
+		random:           make([]byte, 32),
+		sessionId:        hello.sessionId,
+		cipherSuite:      firstSuite,
+		supportedVersion: VersionTLS13,
+		serverShare: keyShare{
+			group: CurveP256,
+			data:  serverKey.PublicKey().Bytes(),
+		},
+	}
+	if _, err := rand.Read(serverHello.random); err != nil {
+		t.Fatal(err)
+	}
+	serverHelloBytes := mustMarshal(t, serverHello)
+	encryptedExtensions := &encryptedExtensionsMsg{
+		alpnProtocol:            "h3",
+		quicTransportParameters: []byte{},
+		earlyData:               true,
+	}
+	encryptedExtensionsBytes := mustMarshal(t, encryptedExtensions)
+
+	if err := cli2.conn.HandleData(QUICEncryptionLevelInitial, serverHelloBytes); err != nil {
+		t.Fatalf("HandleData(ServerHello): %v", err)
+	}
+	err = cli2.conn.HandleData(QUICEncryptionLevelHandshake, encryptedExtensionsBytes)
+	if err == nil {
+		t.Fatal("client accepted early_data without a PSK; want illegal_parameter error")
+	}
+	if !errors.Is(err, AlertError(alertIllegalParameter)) {
+		t.Fatalf("handshake error = %v; want alert illegal_parameter", err)
 	}
 }
